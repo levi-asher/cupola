@@ -316,6 +316,10 @@ class EmbyDialect implements MediaBrowserDialect {
     return jellyfinVirtualFoldersFromJson(_itemsOf(response.data));
   }
 
+  /// `AnyProviderIdEquals`, as Emby's own API description has it.
+  @override
+  bool get filtersByProviderId => true;
+
   /// Null: Emby answers a series' episodes in aired order already, and a
   /// `SortBy` it does not know (`AiredEpisodeOrder` is Jellyfin's) is a 500.
   @override

@@ -810,6 +810,8 @@ void main() {
         adapter.lastUri!.queryParameters['anyProviderIdEquals'],
         'tmdb.603',
       );
+      // Emby filters, so the one request is the whole lookup.
+      expect(adapter.callCount, 1);
     });
   });
 

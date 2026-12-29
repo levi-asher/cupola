@@ -497,11 +497,12 @@ void main() {
         expect(unverified, isNull);
         expect(verified?.title, WorldTitles.sintel.title);
         // The server did answer with the item: the app's own check refused it.
+        // One read of the library each, and one more of the title it found.
         expect(
           harness.network
               .requestsTo(WorldIds.jellyfin)
               .where((r) => r.path == '/Items'),
-          hasLength(2),
+          hasLength(3),
         );
       },
     );

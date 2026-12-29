@@ -159,6 +159,10 @@ abstract interface class MediaBrowserDialect {
   /// The libraries, as the server lists them, parsed.
   Future<List<JellyfinVirtualFolder>> virtualFolders(ApiClient api);
 
+  /// Whether `/Items` honours `anyProviderIdEquals`. A server that does not
+  /// ignores it, and answers with the start of the whole library.
+  bool get filtersByProviderId;
+
   /// The `sortBy` that puts a series' episodes in aired order, or null when
   /// the server already answers in that order and rejects the word.
   String? get episodeSortBy;
@@ -404,6 +408,11 @@ class JellyfinDialect implements MediaBrowserDialect {
     final response = await api.get('/Library/VirtualFolders');
     return jellyfinVirtualFoldersFromJson(response.data);
   }
+
+  /// `/Items` has no such parameter, from 10.8 to 12.4. Measured on 12.4: asked
+  /// for one film by its TMDB id, it answers the first films by name.
+  @override
+  bool get filtersByProviderId => false;
 
   /// A single value, not a CSV, unlike `/Items`. Aired order is what an
   /// episode list means; `SortName` would order "Episode 10" before

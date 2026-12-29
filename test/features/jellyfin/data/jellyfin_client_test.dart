@@ -10,6 +10,7 @@ import 'package:cupola/features/stream/domain/models/stream_item.dart';
 import 'package:cupola/features/stream/domain/models/stream_library.dart';
 import 'package:cupola/features/stream/domain/models/stream_library_page.dart';
 import 'package:cupola/features/stream/domain/models/stream_session.dart';
+import 'package:cupola/features/stream/domain/stream_external_match.dart';
 
 import '../../../test_helpers/capturing_http_adapter.dart';
 import '../../../test_helpers/fixtures.dart';
@@ -43,6 +44,82 @@ class _ConversationAdapter extends CapturingHttpAdapter {
   Iterable<Uri> matching(String fragment) =>
       uris.where((uri) => uri.path.contains(fragment));
 }
+
+/// `/Items` as Jellyfin answers it: by sort name, a page at a time, honouring
+/// the parameters it has and ignoring the ones it does not, so
+/// `anyProviderIdEquals` changes nothing. Measured on 12.4.
+class _LibraryAdapter extends _ConversationAdapter {
+  _LibraryAdapter(this.library, {this.failFrom, this.total});
+
+  final List<Map<String, dynamic>> library;
+
+  /// The request, counted from one, from which the server stops answering.
+  final int? failFrom;
+
+  /// The `TotalRecordCount` it claims, when not the rows it holds.
+  final int? total;
+
+  Iterable<Map<String, String>> get queries =>
+      uris.map((uri) => uri.queryParameters);
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) {
+    final query = options.uri.queryParameters;
+    final ids = query['ids']?.split(',');
+    final types = query['includeItemTypes']?.split(',');
+    final fields = query['fields']?.split(',') ?? const [];
+    final rows = [
+      for (final item in library)
+        if ((ids == null || ids.contains(item['Id'])) &&
+            (types == null || types.contains(item['Type'])))
+          {
+            for (final MapEntry(:key, :value) in item.entries)
+              if ((key != 'ProviderIds' && key != 'MediaStreams') ||
+                  fields.contains(key))
+                key: value,
+            if (query['userId'] != null && query['enableUserData'] == 'true')
+              'UserData': {'Played': true},
+          },
+    ]..sort((a, b) => '${a['Name']}'.compareTo('${b['Name']}'));
+    final start = int.parse(query['startIndex'] ?? '0');
+    final limit = int.parse(query['limit'] ?? '${rows.length}');
+    response = {
+      'Items': rows.skip(start).take(limit).toList(),
+      'TotalRecordCount': total ?? rows.length,
+      'StartIndex': start,
+    };
+    if (failFrom case final from? when uris.length + 1 >= from) {
+      statusCode = 500;
+    }
+    return super.fetch(options, requestStream, cancelFuture);
+  }
+}
+
+/// A title of a [_LibraryAdapter], under the TMDB id [tmdb] when it has one.
+Map<String, dynamic> _title(
+  String name, {
+  int? tmdb,
+  String? id,
+  String type = 'Movie',
+}) => {
+  'Id': id ?? 'id-$name',
+  'Name': name,
+  'Type': type,
+  'ProviderIds': {if (tmdb != null) 'Tmdb': '$tmdb'},
+  'MediaStreams': [
+    {'Type': 'Video', 'Width': 3840, 'Height': 2160},
+  ],
+};
+
+/// [count] films, `Film 0000` under TMDB's 1000 and on.
+List<Map<String, dynamic>> _films(int count) => [
+  for (var i = 0; i < count; i++)
+    _title('Film ${'$i'.padLeft(4, '0')}', tmdb: 1000 + i),
+];
 
 /// A client whose transport is stubbed but whose request building (base URL,
 /// headers, query parameters) is entirely its own.
@@ -1109,6 +1186,152 @@ void main() {
         response: answer(_seriesId, 'Episode', '95396'),
       );
       expect(await _client(adapter).getTitleKey(_seriesId), isNull);
+    });
+  });
+
+  group('lookupByExternalId, on a server with no filter by provider id', () {
+    test(
+      'finds a film late in the alphabet, as it finds an early one',
+      () async {
+        for (final tmdb in [1000, 1030]) {
+          final lookup = await _client(
+            _LibraryAdapter(_films(31)),
+          ).lookupByExternalId(tmdbId: '$tmdb', kind: StreamItemKind.movie);
+
+          expect(lookup.outcome, StreamLookupOutcome.found, reason: '$tmdb');
+          expect(lookup.item?.externalIds.tmdb, '$tmdb');
+        }
+      },
+    );
+
+    test('finds a series among more than ten, never the film that shares its '
+        'number', () async {
+      final adapter = _LibraryAdapter([
+        _title('A film', tmdb: 95396),
+        for (var i = 0; i < 12; i++)
+          _title('Show ${'$i'.padLeft(2, '0')}', tmdb: i + 1, type: 'Series'),
+        _title('Zeta', tmdb: 95396, type: 'Series'),
+      ]);
+
+      final lookup = await _client(
+        adapter,
+      ).lookupByExternalId(tmdbId: '95396', kind: StreamItemKind.series);
+
+      expect(lookup.item?.title, 'Zeta');
+    });
+
+    test('reads a large library page by page, for its ids alone, and only as '
+        'far as the title', () async {
+      final adapter = _LibraryAdapter(_films(1200));
+
+      final lookup = await _client(
+        adapter,
+      ).lookupByExternalId(tmdbId: '1700', kind: StreamItemKind.movie);
+
+      expect(lookup.item?.title, 'Film 0700');
+      // Two pages of ids, then the title itself.
+      expect(adapter.uris, hasLength(3));
+      final pages = adapter.queries.take(2).toList();
+      expect(pages.map((query) => query['startIndex']), ['0', '500']);
+      for (final query in pages) {
+        expect(query['fields'], 'ProviderIds');
+        expect(query['enableImages'], 'false');
+        expect(query['enableUserData'], 'false');
+        // A server may hide the films of a collection behind it.
+        expect(query['collapseBoxSetItems'], 'false');
+      }
+      expect(adapter.queries.last['ids'], 'id-Film 0700');
+    });
+
+    test('the title comes with its picture and the watch state', () async {
+      final item = (await _client(
+        _LibraryAdapter(_films(31)),
+      ).lookupByExternalId(tmdbId: '1030', kind: StreamItemKind.movie)).item;
+
+      expect(item?.isPlayed, isTrue);
+      expect(item?.video?.resolution, isNotNull);
+    });
+
+    test('is found with no viewer chosen, without the watch state', () async {
+      final adapter = _LibraryAdapter(_films(31));
+
+      final item = (await _client(
+        adapter,
+        userId: '',
+      ).lookupByExternalId(tmdbId: '1030', kind: StreamItemKind.movie)).item;
+
+      expect(item?.title, 'Film 0030');
+      expect(item?.isPlayed, isFalse);
+      expect(
+        adapter.queries.any((query) => query.containsKey('userId')),
+        isFalse,
+      );
+    });
+
+    test('a film added since the last lookup is found', () async {
+      final library = _films(31);
+      final client = _client(_LibraryAdapter(library));
+      Future<StreamLookupOutcome> outcome() async =>
+          (await client.lookupByExternalId(
+            tmdbId: '77',
+            kind: StreamItemKind.movie,
+          )).outcome;
+
+      expect(await outcome(), StreamLookupOutcome.notVerified);
+      library.add(_title('Zulu', tmdb: 77));
+      expect(await outcome(), StreamLookupOutcome.found);
+    });
+
+    test('the same film in two libraries is the first of them', () async {
+      final lookup = await _client(
+        _LibraryAdapter([
+          ..._films(12),
+          _title('Zulu', tmdb: 77, id: 'hd'),
+          _title('Zulu', tmdb: 77, id: 'uhd'),
+        ]),
+      ).lookupByExternalId(tmdbId: '77', kind: StreamItemKind.movie);
+
+      expect(lookup.item?.id, 'hd');
+    });
+
+    test('a film without ids is no match, and an empty library holds '
+        'nothing', () async {
+      Future<StreamLookupOutcome> outcome(
+        List<Map<String, dynamic>> library,
+      ) async => (await _client(
+        _LibraryAdapter(library),
+      ).lookupByExternalId(tmdbId: '77', kind: StreamItemKind.movie)).outcome;
+
+      expect(await outcome([_title('Zulu')]), StreamLookupOutcome.notVerified);
+      expect(await outcome([]), StreamLookupOutcome.notInLibrary);
+    });
+
+    test('a library that ends before its total is read once to its end, not '
+        'for ever', () async {
+      final adapter = _LibraryAdapter(_films(31), total: 40);
+
+      final lookup = await _client(
+        adapter,
+      ).lookupByExternalId(tmdbId: '77', kind: StreamItemKind.movie);
+
+      expect(lookup.outcome, StreamLookupOutcome.notVerified);
+      expect(adapter.uris, hasLength(2));
+    });
+
+    test('a server that stops answering throws, on any request: it never '
+        'reads as a library without the title', () async {
+      // The first page, the second, and the title itself.
+      for (final request in [1, 2, 3]) {
+        final adapter = _LibraryAdapter(_films(1200), failFrom: request);
+
+        await expectLater(
+          _client(
+            adapter,
+          ).lookupByExternalId(tmdbId: '1700', kind: StreamItemKind.movie),
+          throwsA(isA<DioException>()),
+          reason: 'request $request',
+        );
+      }
     });
   });
 

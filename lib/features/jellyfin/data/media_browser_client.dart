@@ -752,9 +752,9 @@ class MediaBrowserClient implements StreamServerClient {
     int? year,
     CancelToken? cancelToken,
   }) async {
-    // `anyProviderIdEquals` takes `provider.value` pairs; passing several is an
-    // OR, which is what we want: an arr may know a film by TMDB and a series by
-    // TVDB, and either identifies the same thing here.
+    // `provider.value` pairs, as `anyProviderIdEquals` takes them; passing
+    // several is an OR, which is what we want: an arr may know a film by TMDB
+    // and a series by TVDB, and either identifies the same thing here.
     final pairs = <String>[
       if (tmdbId != null && tmdbId.isNotEmpty) 'tmdb.$tmdbId',
       if (tvdbId != null && tvdbId.isNotEmpty) 'tvdb.$tvdbId',
@@ -778,19 +778,30 @@ class MediaBrowserClient implements StreamServerClient {
     // out without a viewer made the slot Plex-only in practice.
     final userId = _resolveViewerId(null);
 
+    // Only the two kinds an arr record can be. Without this an episode,
+    // which carries TVDB and IMDb ids of its own, in the same namespaces a
+    // series uses, is a legitimate hit for a Sonarr lookup.
+    final itemTypes = switch (kind) {
+      StreamItemKind.movie => 'Movie',
+      StreamItemKind.series => 'Series',
+      _ => 'Movie,Series',
+    };
+
+    if (!_dialect.filtersByProviderId) {
+      return _lookupInWholeLibrary(
+        query,
+        itemTypes: itemTypes,
+        userId: userId,
+        cancelToken: cancelToken,
+      );
+    }
+
     // Not caught: a server that did not answer is not a library without the
     // title, and the caller says which it was.
     final items = await _fetchItems('/Items', {
       'recursive': true,
       'anyProviderIdEquals': pairs.join(','),
-      // Only the two kinds an arr record can be. Without this an episode,
-      // which carries TVDB and IMDb ids of its own, in the same namespaces a
-      // series uses, is a legitimate hit for a Sonarr lookup.
-      'includeItemTypes': switch (kind) {
-        StreamItemKind.movie => 'Movie',
-        StreamItemKind.series => 'Series',
-        _ => 'Movie,Series',
-      },
+      'includeItemTypes': itemTypes,
       // Several rows, not one: the filter is an OR, so a film sharing the
       // series' TMDB number is a hit too, and the first row is simply
       // whichever sorted first. The matcher picks among them.
@@ -815,6 +826,73 @@ class MediaBrowserClient implements StreamServerClient {
   /// number); more only arrive when the filter was ignored, and then none of
   /// them is verified anyway.
   static const int _kExternalMatchCandidates = 10;
+
+  /// [lookupByExternalId] on a server that cannot filter by provider id: the
+  /// ids of the whole library, a page at a time, matched here, then the title
+  /// itself.
+  ///
+  /// The pages carry the ids and nothing else (some 370 bytes a title), and
+  /// stop at the first title every asked id confirms. Nothing is kept between
+  /// lookups, so a film added a minute ago is found.
+  ///
+  /// Not caught, on any page: a library read in part cannot say the title is
+  /// not there.
+  Future<StreamExternalLookup> _lookupInWholeLibrary(
+    StreamExternalQuery query, {
+    required String itemTypes,
+    required String? userId,
+    CancelToken? cancelToken,
+  }) async {
+    StreamItem? best;
+    var bestScore = -1;
+    var startIndex = 0;
+    var hasMore = true;
+    while (hasMore && bestScore < query.idCount) {
+      final page = await _fetchItemsPage('/Items', {
+        'recursive': true,
+        'includeItemTypes': itemTypes,
+        'startIndex': startIndex,
+        'limit': _kExternalMatchPageSize,
+        // A page is only a page of something in a stable order.
+        ..._sortQuery(StreamLibrarySort.name),
+        // Left out, a server may answer with a collection in place of the
+        // films in it: when it is set to, and always when no viewer is named.
+        'collapseBoxSetItems': false,
+        'fields': 'ProviderIds',
+        'enableImages': false,
+        'enableUserData': false,
+        // Who is asking decides which libraries are read.
+        'userId': ?userId,
+      }, cancelToken: cancelToken);
+      for (final item in page.items) {
+        final score = streamExternalMatchScore(item, query);
+        if (score != null && score > bestScore) {
+          best = item;
+          bestScore = score;
+        }
+      }
+      final read = page.toLibraryPage(startIndex);
+      startIndex = read.nextStartIndex;
+      // An empty page ends it whatever the total says, or a library that
+      // shrank meanwhile would be asked for ever.
+      hasMore = page.rows > 0 && read.hasMore;
+    }
+    if (best == null) {
+      return startIndex == 0
+          ? const StreamExternalLookup.notInLibrary()
+          : const StreamExternalLookup.notVerified();
+    }
+    final items = await _fetchItems('/Items', {
+      'ids': best.id,
+      'fields': '$_browseFields,MediaStreams',
+      'userId': ?userId,
+      if (userId != null) 'enableUserData': true,
+    }, cancelToken: cancelToken);
+    return StreamExternalLookup.of(items, query);
+  }
+
+  /// How many titles one page of [_lookupInWholeLibrary] reads.
+  static const int _kExternalMatchPageSize = 500;
 
   @override
   Future<List<StreamItem>> getEpisodes(
